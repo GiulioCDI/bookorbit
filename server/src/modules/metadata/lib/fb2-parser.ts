@@ -6,6 +6,7 @@ import { BOOKORBIT_NS_PREFIX } from '../../../common/bookorbit-ns';
 import { canonicalIsbn13 } from '../../../common/text-match/isbn-normalize';
 import { decodeFb2Document } from '../../../common/utils/fb2-encoding.utils';
 import { parsePublishedDateKey } from '../../../common/utils/published-date.utils';
+import { readLargeFb2Text } from './fb2-large-file';
 import { findIsbnInText, type IsbnHit, markupToScanText, mergeIsbnHits, pickSingleIsbn } from './isbn-detect';
 
 // Characters of body markup read from each end; the copyright notice sits at the start or the end.
@@ -161,10 +162,20 @@ export function collectFb2IsbnHits(xml: string): IsbnHit[] {
   return mergeIsbnHits(passages.map((passage) => findIsbnInText(markupToScanText(passage))));
 }
 
+/** The XML holding the description and the XML holding the body: the whole document for both, unless it is large. */
+async function readFb2Text(absolutePath: string): Promise<{ descriptionXml: string; bodyXml: string }> {
+  const parts = await readLargeFb2Text(absolutePath);
+  if (parts) return parts;
+  // FB2 is commonly published in windows-1251 or koi8-r, so honour the
+  // encoding declared in the file instead of assuming UTF-8.
+  const { text: xml } = decodeFb2Document(await readFile(absolutePath));
+  return { descriptionXml: xml, bodyXml: xml };
+}
+
 /** Every ISBN printed at the start and end of an FB2 file's body, or null when the file cannot be read. */
 export async function readFb2IsbnHits(absolutePath: string): Promise<IsbnHit[] | null> {
   try {
-    return collectFb2IsbnHits(decodeFb2Document(await readFile(absolutePath)).text);
+    return collectFb2IsbnHits((await readFb2Text(absolutePath)).bodyXml);
   } catch {
     return null;
   }
@@ -186,10 +197,8 @@ function isbnFields(
 
 export async function parseFb2File(absolutePath: string): Promise<Fb2Metadata | null> {
   try {
-    // FB2 is commonly published in windows-1251 or koi8-r, so honour the
-    // encoding declared in the file instead of assuming UTF-8.
-    const { text: xml } = decodeFb2Document(await readFile(absolutePath));
-    const doc = parser.parse(xml) as Record<string, unknown>;
+    const { descriptionXml, bodyXml } = await readFb2Text(absolutePath);
+    const doc = parser.parse(descriptionXml) as Record<string, unknown>;
 
     const fb = (doc['FictionBook'] ?? doc['fictionbook']) as Record<string, unknown> | undefined;
     if (!fb) return null;
@@ -274,7 +283,7 @@ export async function parseFb2File(absolutePath: string): Promise<Fb2Metadata | 
       genres,
       tags,
       publisher: text(publishInfo?.['publisher']),
-      ...isbnFields(text(publishInfo?.['isbn']), parseCustomInfo(description), xml),
+      ...isbnFields(text(publishInfo?.['isbn']), parseCustomInfo(description), bodyXml),
     };
   } catch {
     return null;

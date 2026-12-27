@@ -11,7 +11,7 @@ import {
   locateElement,
   scanChildElements,
   startTagOf,
-} from './fb2-element-scanner';
+} from '../../../../common/fb2/fb2-element-scanner';
 
 /**
  * Child order required by the FB2 schema. Real-world files frequently deviate,

@@ -2,6 +2,7 @@ import { readFile, stat } from 'fs/promises';
 import { PDFDocument } from 'pdf-lib';
 
 import { BOOKORBIT_NS_PREFIX } from '../../../common/bookorbit-ns';
+import { MAX_BUFFERED_METADATA_BYTES } from '../../../common/constants/upload.constants';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { splitPdfInfoList } from '../../../common/utils/pdf-info.utils';
 import { parsePdfFileInWorker } from './pdf-parse-worker-runner';
@@ -60,6 +61,8 @@ export interface PdfParseOptions {
 
 export const PDF_BUFFER_WARNING_BYTES = 25 * 1024 * 1024;
 
+type PdfInfo = Omit<PopplerPdfMetadata, 'xmpXml'>;
+
 function clean(value: string | undefined): string | null {
   if (!value) return null;
   const s = value.trim();
@@ -84,6 +87,12 @@ function createLargeBufferWarning(absolutePath: string, sizeBytes: number): PdfP
 export async function parsePdfFile(absolutePath: string, options: PdfParseOptions = {}): Promise<PdfParsed | null> {
   try {
     const fileStats = await stat(absolutePath);
+    if (fileStats.size > MAX_BUFFERED_METADATA_BYTES) {
+      // pdf-lib needs the whole file in memory; poppler reads the same fields from disk.
+      const popplerMetadata = await extractPopplerPdfMetadata(absolutePath);
+      if (!popplerMetadata) throw new Error('Poppler returned no metadata');
+      return await buildPdfParsed(absolutePath, popplerMetadata, popplerMetadata.xmpXml, options);
+    }
     if (fileStats.size >= PDF_BUFFER_WARNING_BYTES) {
       options.onWarning?.(createLargeBufferWarning(absolutePath, fileStats.size));
       const result = await parsePdfFileInWorker({
@@ -118,20 +127,29 @@ export async function parsePdfBuffer(absolutePath: string, buf: Buffer, options:
     }
   }
 
-  // XMP is the authoritative source; Info Dictionary is fallback-only.
+  const canTrustPdfLibInfo = !isEncrypted || popplerMetadata !== null;
+  const info: PdfInfo = popplerMetadata ?? {
+    title: canTrustPdfLibInfo ? clean(doc.getTitle()) : null,
+    author: canTrustPdfLibInfo ? clean(doc.getAuthor()) : null,
+    creator: canTrustPdfLibInfo ? clean(doc.getCreator()) : null,
+    producer: canTrustPdfLibInfo ? clean(doc.getProducer()) : null,
+    subject: canTrustPdfLibInfo ? clean(doc.getSubject()) : null,
+    keywords: canTrustPdfLibInfo ? clean(doc.getKeywords()) : null,
+    pageCount: null,
+  };
   const xmpXml = popplerMetadata?.xmpXml ?? (isEncrypted ? null : extractXmpXml(doc));
+  return buildPdfParsed(absolutePath, { ...info, pageCount: info.pageCount ?? doc.getPageCount() }, xmpXml, options);
+}
+
+/** Maps what either reader found in a PDF, and adds the ISBN its pages print and its cover. */
+async function buildPdfParsed(absolutePath: string, info: PdfInfo, xmpXml: string | null, options: PdfParseOptions): Promise<PdfParsed> {
+  // XMP is the authoritative source; Info Dictionary is fallback-only.
   const xmp: XmpParsed | null = xmpXml ? parseXmp(xmpXml) : null;
   const hasXmp = xmp !== null;
 
-  const canTrustPdfLibInfo = !isEncrypted || popplerMetadata !== null;
-  const infoTitle = popplerMetadata ? popplerMetadata.title : canTrustPdfLibInfo ? clean(doc.getTitle()) : null;
-  const infoAuthorRaw = popplerMetadata ? popplerMetadata.author : canTrustPdfLibInfo ? clean(doc.getAuthor()) : null;
-  const infoCreator = popplerMetadata ? popplerMetadata.creator : canTrustPdfLibInfo ? clean(doc.getCreator()) : null;
-  const infoProducer = popplerMetadata ? popplerMetadata.producer : canTrustPdfLibInfo ? clean(doc.getProducer()) : null;
-  const infoSubject = popplerMetadata ? popplerMetadata.subject : canTrustPdfLibInfo ? clean(doc.getSubject()) : null;
-  const infoKeywords = splitPdfInfoList(popplerMetadata ? popplerMetadata.keywords : canTrustPdfLibInfo ? clean(doc.getKeywords()) : null);
-  const isBookorbitInfo = infoCreator === BOOKORBIT_NS_PREFIX;
-  const infoAuthors = splitPdfInfoList(infoAuthorRaw).map((name) => ({ name, sortName: null }));
+  const infoKeywords = splitPdfInfoList(info.keywords);
+  const isBookorbitInfo = info.creator === BOOKORBIT_NS_PREFIX;
+  const infoAuthors = splitPdfInfoList(info.author).map((name) => ({ name, sortName: null }));
 
   // With no ISBN in the XMP, the one ISBN the first and last pages print, if they print exactly one.
   const isbn =
@@ -139,7 +157,7 @@ export async function parsePdfBuffer(absolutePath: string, buf: Buffer, options:
       ? { isbn10: xmp.isbn10 ?? null, isbn13: xmp.isbn13 ?? null }
       : options.scanIsbn === false
         ? { isbn10: null, isbn13: null }
-        : pickSingleIsbn((await readPdfIsbnHits(absolutePath, popplerMetadata?.pageCount ?? doc.getPageCount())) ?? []);
+        : pickSingleIsbn((await readPdfIsbnHits(absolutePath, info.pageCount)) ?? []);
 
   let coverBuffer: Buffer | null = null;
   if (options.extractCover === true) {
@@ -151,11 +169,11 @@ export async function parsePdfBuffer(absolutePath: string, buf: Buffer, options:
   }
 
   return {
-    title: hasXmp ? xmp.title : infoTitle,
+    title: hasXmp ? xmp.title : info.title,
     subtitle: xmp?.subtitle ?? null,
     authors: hasXmp ? xmp.authors : infoAuthors,
-    description: hasXmp ? xmp.description : infoSubject,
-    publisher: hasXmp ? (xmp.publisher ?? null) : isBookorbitInfo ? infoProducer : null,
+    description: hasXmp ? xmp.description : info.subject,
+    publisher: hasXmp ? (xmp.publisher ?? null) : isBookorbitInfo ? info.producer : null,
     publishedDate: xmp?.publishedDate ?? null,
     publishedYear: xmp?.publishedYear ?? null,
     language: xmp?.language ?? null,
@@ -167,9 +185,7 @@ export async function parsePdfBuffer(absolutePath: string, buf: Buffer, options:
     seriesName: xmp?.seriesName ?? null,
     seriesIndex: xmp?.seriesIndex ?? null,
     rating: xmp?.rating ?? null,
-    pageCount: hasXmp
-      ? (xmp.pageCount ?? (xmp.pageCountCleared || isBookorbitInfo ? null : (popplerMetadata?.pageCount ?? doc.getPageCount())))
-      : (popplerMetadata?.pageCount ?? doc.getPageCount()),
+    pageCount: hasXmp ? (xmp.pageCount ?? (xmp.pageCountCleared || isBookorbitInfo ? null : info.pageCount)) : info.pageCount,
     googleBooksId: xmp?.googleBooksId ?? null,
     goodreadsId: xmp?.goodreadsId ?? null,
     amazonId: xmp?.amazonId ?? null,
