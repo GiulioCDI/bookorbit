@@ -5,6 +5,7 @@ import { deflateRawSync } from 'zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { getSevenZip } from '../sevenzip';
+import { buildTestRar } from './rar-test-archive';
 import { ARCHIVE_BOUNDS, createArchiveBudget, extractReleaseArchive, ReleaseArchiveError } from './release-archive';
 
 /** The real module loads a WASM binary; only the filesystem it hands back matters here. */
@@ -353,6 +354,47 @@ function parentsOf(path: string): string[] {
   const segments = path.split('/').slice(1, -1);
   return segments.map((_, index) => `/${segments.slice(0, index + 1).join('/')}`);
 }
+
+describe('extractReleaseArchive with a RAR', () => {
+  let root: string;
+  let archivePath: string;
+  let target: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'release-archive-rar-'));
+    archivePath = join(root, 'release.rar');
+    target = join(root, 'out');
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('extracts a release with its folders', async () => {
+    await writeFile(
+      archivePath,
+      buildTestRar([
+        { name: 'book.epub', data: Buffer.from('book') },
+        { name: 'extras/cover.jpg', data: Buffer.from('cover') },
+      ]),
+    );
+
+    await extractReleaseArchive(archivePath, 'rar', target);
+
+    await expect(readFile(join(target, 'book.epub'), 'utf8')).resolves.toBe('book');
+    await expect(readFile(join(target, 'extras', 'cover.jpg'), 'utf8')).resolves.toBe('cover');
+  });
+
+  it('keeps the reason an unsafe archive was refused', async () => {
+    await writeFile(archivePath, buildTestRar([{ name: '../escaped.epub', data: Buffer.from('book') }]));
+    await expect(extractReleaseArchive(archivePath, 'rar', target)).rejects.toThrow('escapes the extraction folder');
+  });
+
+  it('refuses a file that is not a readable archive', async () => {
+    await writeFile(archivePath, 'not a rar archive');
+    await expect(extractReleaseArchive(archivePath, 'rar', target)).rejects.toThrow('That RAR file could not be read');
+  });
+});
 
 describe('extractReleaseArchive with a 7z', () => {
   let workspace: string;
