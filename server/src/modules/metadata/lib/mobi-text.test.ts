@@ -1,4 +1,4 @@
-import { collectMobiIsbnHits, decompressPalmDoc, readMobiTextWindows } from './mobi-text';
+import { collectMobiIsbnHits, decompressPalmDoc, readMobiTextWindows, type MobiRecords } from './mobi-text';
 
 const ISBN_13 = '9780306406157';
 const ISBN_HUMAN = '978-0-306-40615-7';
@@ -10,8 +10,8 @@ interface MobiTextOptions {
   extraFlags?: number;
 }
 
-/** A PalmDB with a record 0 header and the given text records, plus the record offsets. */
-function buildMobi(records: Buffer[], options: MobiTextOptions = {}): { buf: Buffer; offsets: number[] } {
+/** A record 0 header and the given text records, read the way the parser reads them from a file. */
+function buildMobi(records: Buffer[], options: MobiTextOptions = {}): { rec0: Buffer; book: MobiRecords } {
   const headerLength = 0xe8;
   const rec0 = Buffer.alloc(16 + headerLength);
   rec0.writeUInt16BE(options.compression ?? 1, 0);
@@ -24,18 +24,8 @@ function buildMobi(records: Buffer[], options: MobiTextOptions = {}): { buf: Buf
   rec0.writeUInt16BE(options.extraFlags ?? 0, 0xf2);
 
   const all = [rec0, ...records];
-  const listStart = 78;
-  const dataStart = listStart + all.length * 8;
-  const header = Buffer.alloc(dataStart);
-  header.writeUInt16BE(all.length, 76);
-  const offsets: number[] = [];
-  let offset = dataStart;
-  all.forEach((record, index) => {
-    header.writeUInt32BE(offset, listStart + index * 8);
-    offsets.push(offset);
-    offset += record.length;
-  });
-  return { buf: Buffer.concat([header, ...all]), offsets };
+  const read = (index: number, maxBytes: number) => Promise.resolve(all[index].subarray(0, maxBytes));
+  return { rec0, book: { count: all.length, read } };
 }
 
 function html(text: string): Buffer {
@@ -61,55 +51,55 @@ describe('decompressPalmDoc', () => {
 });
 
 describe('readMobiTextWindows', () => {
-  it('reads uncompressed text records', () => {
-    const { buf, offsets } = buildMobi([html(`ISBN ${ISBN_HUMAN}`)]);
-    expect(collectMobiIsbnHits(buf, offsets)).toMatchObject([{ value: ISBN_13, labeled: true }]);
+  it('reads uncompressed text records', async () => {
+    const { rec0, book } = buildMobi([html(`ISBN ${ISBN_HUMAN}`)]);
+    expect(await collectMobiIsbnHits(rec0, book)).toMatchObject([{ value: ISBN_13, labeled: true }]);
   });
 
-  it('reads PalmDOC text records', () => {
-    const { buf, offsets } = buildMobi([html(`Copyright. ISBN ${ISBN_HUMAN}`)], { compression: 2 });
-    expect(collectMobiIsbnHits(buf, offsets)).toMatchObject([{ value: ISBN_13, labeled: true }]);
+  it('reads PalmDOC text records', async () => {
+    const { rec0, book } = buildMobi([html(`Copyright. ISBN ${ISBN_HUMAN}`)], { compression: 2 });
+    expect(await collectMobiIsbnHits(rec0, book)).toMatchObject([{ value: ISBN_13, labeled: true }]);
   });
 
-  it('finds an ISBN split across two records', () => {
-    const { buf, offsets } = buildMobi([Buffer.from('<p>ISBN 978-0-306-'), Buffer.from('40615-7</p>')]);
-    expect(collectMobiIsbnHits(buf, offsets)).toMatchObject([{ value: ISBN_13 }]);
+  it('finds an ISBN split across two records', async () => {
+    const { rec0, book } = buildMobi([Buffer.from('<p>ISBN 978-0-306-'), Buffer.from('40615-7</p>')]);
+    expect(await collectMobiIsbnHits(rec0, book)).toMatchObject([{ value: ISBN_13 }]);
   });
 
-  it('strips trailing entries before reading the text', () => {
+  it('strips trailing entries before reading the text', async () => {
     const indexEntry = Buffer.from([0x37, 0x37, 0x83]);
     const multibyte = Buffer.from([0x30]);
-    const { buf, offsets } = buildMobi([Buffer.concat([Buffer.from(`ISBN ${ISBN_HUMAN}`), multibyte, indexEntry])], { extraFlags: 0b11 });
-    expect(collectMobiIsbnHits(buf, offsets)).toMatchObject([{ value: ISBN_13, labeled: true }]);
+    const { rec0, book } = buildMobi([Buffer.concat([Buffer.from(`ISBN ${ISBN_HUMAN}`), multibyte, indexEntry])], { extraFlags: 0b11 });
+    expect(await collectMobiIsbnHits(rec0, book)).toMatchObject([{ value: ISBN_13, labeled: true }]);
   });
 
-  it('decodes CP1252 text', () => {
-    const { buf, offsets } = buildMobi([Buffer.from([0x63, 0x61, 0x66, 0xe9])], { encoding: 1252 });
-    expect(readMobiTextWindows(buf, offsets)).toEqual(['café']);
+  it('decodes CP1252 text', async () => {
+    const { rec0, book } = buildMobi([Buffer.from([0x63, 0x61, 0x66, 0xe9])], { encoding: 1252 });
+    expect(await readMobiTextWindows(rec0, book)).toEqual(['café']);
   });
 
-  it('reads only the front and back records of a long book', () => {
+  it('reads only the front and back records of a long book', async () => {
     const records = Array.from({ length: 40 }, (_, index) => html(index === 25 ? `ISBN ${ISBN_HUMAN}` : `page ${index}`));
     const middle = buildMobi(records);
-    expect(collectMobiIsbnHits(middle.buf, middle.offsets)).toEqual([]);
+    expect(await collectMobiIsbnHits(middle.rec0, middle.book)).toEqual([]);
 
     records[35] = html(`ISBN ${ISBN_HUMAN}`);
     const back = buildMobi(records);
-    expect(collectMobiIsbnHits(back.buf, back.offsets)).toMatchObject([{ value: ISBN_13 }]);
+    expect(await collectMobiIsbnHits(back.rec0, back.book)).toMatchObject([{ value: ISBN_13 }]);
   });
 
-  it('returns null for an encrypted book', () => {
-    const { buf, offsets } = buildMobi([html(`ISBN ${ISBN_HUMAN}`)], { encryption: 2 });
-    expect(readMobiTextWindows(buf, offsets)).toBeNull();
+  it('returns null for an encrypted book', async () => {
+    const { rec0, book } = buildMobi([html(`ISBN ${ISBN_HUMAN}`)], { encryption: 2 });
+    expect(await readMobiTextWindows(rec0, book)).toBeNull();
   });
 
-  it('returns null for HUFF/CDIC compression', () => {
-    const { buf, offsets } = buildMobi([html(`ISBN ${ISBN_HUMAN}`)], { compression: 17480 });
-    expect(collectMobiIsbnHits(buf, offsets)).toBeNull();
+  it('returns null for HUFF/CDIC compression', async () => {
+    const { rec0, book } = buildMobi([html(`ISBN ${ISBN_HUMAN}`)], { compression: 17480 });
+    expect(await collectMobiIsbnHits(rec0, book)).toBeNull();
   });
 
-  it('returns no passages for a book without text records', () => {
-    const { buf, offsets } = buildMobi([]);
-    expect(readMobiTextWindows(buf, offsets)).toEqual([]);
+  it('returns no passages for a book without text records', async () => {
+    const { rec0, book } = buildMobi([]);
+    expect(await readMobiTextWindows(rec0, book)).toEqual([]);
   });
 });

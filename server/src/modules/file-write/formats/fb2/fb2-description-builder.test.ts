@@ -2,7 +2,7 @@ import { FB2_BOOK_FILE_WRITE_FIELDS } from '@bookorbit/types';
 
 import type { BookWritePayload, BookWritePayloadKey } from '../../interfaces/book-write-payload.interface';
 import { buildFb2Description, readCoverEntryId } from './fb2-description-builder';
-import { locateElement, scanChildElements } from './fb2-element-scanner';
+import { locateElement, scanChildElements } from '../../../../common/fb2/fb2-element-scanner';
 
 const FULL_MASK = new Set<BookWritePayloadKey>(FB2_BOOK_FILE_WRITE_FIELDS);
 

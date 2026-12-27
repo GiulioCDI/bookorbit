@@ -34,6 +34,7 @@ import { readFile, stat } from 'fs/promises';
 import type { MockedFunction } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 
+import { MAX_BUFFERED_METADATA_BYTES } from '../../../common/constants/upload.constants';
 import { extractPdfCover } from './pdf-cover';
 import { extractPopplerPdfMetadata } from './pdf-poppler-metadata';
 import { parsePdfFile, PDF_BUFFER_WARNING_BYTES, type PdfParsed } from './pdf-parser';
@@ -451,6 +452,51 @@ describe('parsePdfFile', () => {
     );
     expect(mockReadFile).not.toHaveBeenCalled();
     expect(mockPdfLoad).not.toHaveBeenCalled();
+  });
+
+  it('reads a PDF too large to buffer with poppler alone', async () => {
+    mockStat.mockResolvedValue({ size: MAX_BUFFERED_METADATA_BYTES + 1 } as never);
+    mockExtractPopplerPdfMetadata.mockResolvedValue({
+      title: 'Huge Scan',
+      author: 'Author One; Author Two',
+      subject: 'Scanned',
+      keywords: 'tag1, tag2',
+      creator: null,
+      producer: null,
+      pageCount: 900,
+      xmpXml: null,
+    });
+    mockReadPdfIsbnHits.mockResolvedValue([labeledHit('9780306406157')]);
+
+    const parsed = await parsePdfFile('/books/huge.pdf', { extractCover: true });
+
+    expect(parsed).toEqual(
+      expect.objectContaining({
+        title: 'Huge Scan',
+        authors: [
+          { name: 'Author One', sortName: null },
+          { name: 'Author Two', sortName: null },
+        ],
+        description: 'Scanned',
+        tags: ['tag1', 'tag2'],
+        pageCount: 900,
+        isbn13: '9780306406157',
+        coverBuffer: Buffer.from([0xff, 0xd8, 0xff]),
+      }),
+    );
+    expect(mockReadPdfIsbnHits).toHaveBeenCalledWith('/books/huge.pdf', 900);
+    expect(mockReadFile).not.toHaveBeenCalled();
+    expect(mockPdfLoad).not.toHaveBeenCalled();
+    expect(mockParsePdfFileInWorker).not.toHaveBeenCalled();
+  });
+
+  it('returns null and emits a parse warning when poppler cannot read a PDF too large to buffer', async () => {
+    mockStat.mockResolvedValue({ size: MAX_BUFFERED_METADATA_BYTES + 1 } as never);
+    mockExtractPopplerPdfMetadata.mockRejectedValue(new Error('pdfinfo failed'));
+    const onWarning = vi.fn();
+
+    await expect(parsePdfFile('/books/huge.pdf', { onWarning })).resolves.toBeNull();
+    expect(onWarning).toHaveBeenCalledWith(expect.objectContaining({ code: 'parse-failed', errorMessage: 'pdfinfo failed' }));
   });
 
   it('falls back to the native PDF page count when XMP omits bookorbit:pageCount', async () => {
