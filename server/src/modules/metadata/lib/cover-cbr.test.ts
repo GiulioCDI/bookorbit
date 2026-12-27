@@ -1,65 +1,99 @@
-vi.mock('fs/promises', () => ({ readFile: vi.fn() }));
-vi.mock('node-unrar-js', () => ({ createExtractorFromData: vi.fn() }));
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return { ...actual, readFile: vi.fn(actual.readFile) };
+});
 
-import { readFile } from 'fs/promises';
-import { createExtractorFromData } from 'node-unrar-js';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
 
+import { buildTestRar, type RarTestEntry } from '../../../common/archive/rar-test-archive';
+import { ComicFormatExtractor } from '../extractors/comic-format.extractor';
+import { extractCbrMetadata } from './cbz-metadata';
 import { extractCbrCover } from './cover-cbr';
 
-const mockReadFile = readFile as MockedFunction<typeof readFile>;
-const mockCreateExtractor = createExtractorFromData as MockedFunction<typeof createExtractorFromData>;
+const COMIC_INFO = Buffer.from('<ComicInfo><Title>Issue One</Title><Series>Invincible</Series></ComicInfo>');
 
-describe('extractCbrCover', () => {
-  beforeEach(() => {
-    vi.resetAllMocks();
-    mockReadFile.mockResolvedValue(Buffer.from('rar-bytes') as unknown as Awaited<ReturnType<typeof readFile>>);
+describe('CBR extraction', () => {
+  let dir: string;
+  let scratch: string;
+  let archive: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'bookorbit-cbr-test-'));
+    scratch = join(dir, 'tmp');
+    archive = join(dir, 'book.cbr');
+    await mkdir(scratch);
+    vi.mocked(readFile).mockClear();
+    for (const name of ['TMPDIR', 'TEMP', 'TMP']) vi.stubEnv(name, scratch);
   });
 
-  it('picks naturally-sorted first visible image and extracts only that file', async () => {
-    mockCreateExtractor
-      .mockResolvedValueOnce({
-        getFileList: () => ({
-          fileHeaders: [
-            { name: '10.jpg', flags: { directory: false } },
-            { name: '2.jpg', flags: { directory: false } },
-            { name: '.hidden.jpg', flags: { directory: false } },
-          ],
-        }),
-      } as any)
-      .mockResolvedValueOnce({
-        extract: () => ({ files: [{ fileHeader: { flags: { directory: false } }, extraction: Uint8Array.from([7, 7, 7]) }] }),
-      } as any);
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await rm(dir, { recursive: true, force: true });
+  });
 
-    await expect(extractCbrCover('/book.cbr')).resolves.toEqual(Buffer.from([7, 7, 7]));
+  async function writeArchive(entries: RarTestEntry[]): Promise<void> {
+    await writeFile(archive, buildTestRar(entries));
+  }
+
+  it('reads the naturally-sorted first visible image as the cover', async () => {
+    await writeArchive([
+      { name: '10.jpg', data: Buffer.from('ten') },
+      { name: '2.jpg', data: Buffer.from('two') },
+      { name: '.hidden.jpg', data: Buffer.from('hidden') },
+    ]);
+
+    await expect(extractCbrCover(archive)).resolves.toEqual(Buffer.from('two'));
   });
 
   it('chooses a complete base filename before a filename that extends its stem', async () => {
-    const extract = vi.fn(() => ({ files: [{ fileHeader: { flags: { directory: false } }, extraction: Uint8Array.from([1]) }] }));
-    mockCreateExtractor
-      .mockResolvedValueOnce({
-        getFileList: () => ({
-          fileHeaders: [
-            { name: 'IMG_0004_Seite_001_1L.jpg', flags: { directory: false } },
-            { name: 'IMG.jpg', flags: { directory: false } },
-          ],
-        }),
-      } as any)
-      .mockResolvedValueOnce({ extract } as any);
+    await writeArchive([
+      { name: 'IMG_0004_Seite_001_1L.jpg', data: Buffer.from('page') },
+      { name: 'IMG.jpg', data: Buffer.from('cover') },
+    ]);
 
-    await expect(extractCbrCover('/book.cbr')).resolves.toEqual(Buffer.from([1]));
-    expect(extract).toHaveBeenCalledWith({ files: ['IMG.jpg'] });
+    await expect(extractCbrCover(archive)).resolves.toEqual(Buffer.from('cover'));
   });
 
-  it('returns null when archive has no visible image files', async () => {
-    mockCreateExtractor.mockResolvedValue({
-      getFileList: () => ({ fileHeaders: [{ name: 'notes.txt', flags: { directory: false } }] }),
-    } as any);
-
-    await expect(extractCbrCover('/book.cbr')).resolves.toBeNull();
+  it('returns no cover when the archive has no visible image', async () => {
+    await writeArchive([{ name: 'notes.txt', data: Buffer.from('notes') }]);
+    await expect(extractCbrCover(archive)).resolves.toBeNull();
   });
 
-  it('returns null when extraction errors', async () => {
-    mockCreateExtractor.mockRejectedValue(new Error('bad rar'));
-    await expect(extractCbrCover('/book.cbr')).resolves.toBeNull();
+  it('returns nothing for a file that is not a RAR archive', async () => {
+    await writeFile(archive, 'not a rar archive');
+    await expect(extractCbrCover(archive)).resolves.toBeNull();
+    await expect(extractCbrMetadata(archive)).resolves.toBeNull();
+  });
+
+  it('ignores a ComicInfo.xml too large to be one', async () => {
+    await writeArchive([{ name: 'ComicInfo.xml', data: Buffer.concat([COMIC_INFO, Buffer.alloc(8 * 1024 * 1024, ' ')]) }]);
+    await expect(extractCbrMetadata(archive)).resolves.toBeNull();
+  });
+
+  it('reads the cover and ComicInfo.xml of one import together and leaves nothing behind', async () => {
+    await writeArchive([
+      { name: '001.jpg', data: Buffer.from('cover') },
+      { name: 'ComicInfo.xml', data: COMIC_INFO },
+    ]);
+
+    const parsed = await new ComicFormatExtractor('cbr').extract(archive);
+
+    expect(parsed).toMatchObject({ title: 'Issue One', seriesName: 'Invincible', cover: Buffer.from('cover') });
+    await expect(readdir(scratch)).resolves.toEqual([]);
+  });
+
+  it('never reads the whole archive into memory', async () => {
+    await writeArchive([
+      { name: '001.jpg', data: Buffer.from('cover') },
+      { name: 'ComicInfo.xml', data: COMIC_INFO },
+    ]);
+
+    await new ComicFormatExtractor('cbr').extract(archive);
+
+    const readPaths = vi.mocked(readFile).mock.calls.map(([path]) => path);
+    expect(readPaths).toHaveLength(2);
+    expect(readPaths).not.toContain(archive);
   });
 });
