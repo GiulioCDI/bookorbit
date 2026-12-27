@@ -1,9 +1,10 @@
-import { readFile } from 'fs/promises';
+import { open } from 'fs/promises';
 
 import { splitMetadataIsbn } from '../../../common/text-match/isbn-normalize';
 import { htmlToPlainText } from '../../../common/utils/html-to-text.utils';
+import { readFileRange } from '../../../common/utils/read-file-range';
 import { type IsbnHit, pickSingleIsbn } from './isbn-detect';
-import { collectMobiIsbnHits } from './mobi-text';
+import { collectMobiIsbnHits, type MobiRecords } from './mobi-text';
 
 // ── PalmDB / MOBI binary offsets ──────────────────────────────────────────────
 //
@@ -62,6 +63,12 @@ interface MobiParsed {
   recordOffsets: number[];
 }
 
+const PALM_HEADER_BYTES = 78;
+const RECORD_ENTRY_BYTES = 8;
+// The header record holds the metadata, a few kilobytes of it, and the title.
+const MAX_HEADER_RECORD_BYTES = 16 * 1024 * 1024;
+const MAX_COVER_BYTES = 64 * 1024 * 1024;
+
 function readRecords(buf: Buffer): number[] {
   const numRecords = buf.readUInt16BE(76);
   const offsets: number[] = [];
@@ -117,10 +124,10 @@ export function parseMobiBuffer(buf: Buffer): MobiParsed {
   const recordOffsets = readRecords(buf);
   if (recordOffsets.length === 0) throw new Error('No records in PalmDB');
 
-  const rec0Start = recordOffsets[0];
-  const rec0End = recordOffsets[1] ?? buf.length;
-  const rec0 = buf.slice(rec0Start, rec0End);
+  return parseHeaderRecord(buf.subarray(recordOffsets[0], recordOffsets[1] ?? buf.length), recordOffsets);
+}
 
+function parseHeaderRecord(rec0: Buffer, recordOffsets: number[]): MobiParsed {
   if (rec0.length < 20 || rec0.slice(16, 20).toString('ascii') !== 'MOBI') {
     throw new Error('MOBI magic not found');
   }
@@ -170,17 +177,47 @@ export function parseMobiBuffer(buf: Buffer): MobiParsed {
   };
 }
 
+interface OpenMobi {
+  rec0: Buffer;
+  parsed: MobiParsed;
+  records: MobiRecords;
+}
+
+/** Opens a MOBI/AZW3 file and parses its header. The rest is read by record, never as a whole. */
+async function withMobiFile<T>(absolutePath: string, use: (mobi: OpenMobi) => Promise<T>): Promise<T> {
+  const handle = await open(absolutePath, 'r');
+  try {
+    const { size } = await handle.stat();
+    const palmHeader = await readFileRange(handle, 0, PALM_HEADER_BYTES);
+    const recordListBytes = palmHeader.readUInt16BE(76) * RECORD_ENTRY_BYTES;
+    const offsets = readRecords(await readFileRange(handle, 0, PALM_HEADER_BYTES + recordListBytes));
+    if (offsets.length === 0) throw new Error('No records in PalmDB');
+
+    const records: MobiRecords = {
+      count: offsets.length,
+      read: (index, maxBytes) => {
+        const end = Math.min(offsets[index + 1] ?? size, size);
+        return readFileRange(handle, offsets[index], Math.min(end - offsets[index], maxBytes));
+      },
+    };
+    const rec0 = await records.read(0, MAX_HEADER_RECORD_BYTES);
+    return await use({ rec0, parsed: parseHeaderRecord(rec0, offsets), records });
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Parse a MOBI/AZW3 file. With no usable EXTH ISBN, falls back to the one ISBN its text prints, if exactly one. */
 export async function parseMobiFile(absolutePath: string): Promise<MobiParsed | null> {
   try {
-    const buf = await readFile(absolutePath);
-    const parsed = parseMobiBuffer(buf);
-    const embedded = splitMetadataIsbn(parsed.isbn);
-    if (!embedded.isbn10 && !embedded.isbn13) {
-      const found = pickSingleIsbn(collectMobiIsbnHits(buf, parsed.recordOffsets) ?? []);
-      parsed.isbn = found.isbn13 ?? found.isbn10 ?? parsed.isbn;
-    }
-    return parsed;
+    return await withMobiFile(absolutePath, async ({ rec0, parsed, records }) => {
+      const embedded = splitMetadataIsbn(parsed.isbn);
+      if (!embedded.isbn10 && !embedded.isbn13) {
+        const found = pickSingleIsbn((await collectMobiIsbnHits(rec0, records)) ?? []);
+        parsed.isbn = found.isbn13 ?? found.isbn10 ?? parsed.isbn;
+      }
+      return parsed;
+    });
   } catch {
     return null;
   }
@@ -189,8 +226,7 @@ export async function parseMobiFile(absolutePath: string): Promise<MobiParsed | 
 /** Every ISBN printed in a MOBI/AZW3 file's front and back text, or null when its text cannot be read. */
 export async function readMobiIsbnHits(absolutePath: string): Promise<IsbnHit[] | null> {
   try {
-    const buf = await readFile(absolutePath);
-    return collectMobiIsbnHits(buf, parseMobiBuffer(buf).recordOffsets);
+    return await withMobiFile(absolutePath, ({ rec0, records }) => collectMobiIsbnHits(rec0, records));
   } catch {
     return null;
   }
@@ -199,23 +235,20 @@ export async function readMobiIsbnHits(absolutePath: string): Promise<IsbnHit[] 
 /** Extract raw cover image bytes from a MOBI/AZW3 file. Returns null if not found. */
 export async function extractMobiCover(absolutePath: string): Promise<Buffer | null> {
   try {
-    const buf = await readFile(absolutePath);
-    const parsed = parseMobiBuffer(buf);
-    if (parsed.coverRecordIndex === null) return null;
+    return await withMobiFile(absolutePath, async ({ parsed, records }) => {
+      const index = parsed.coverRecordIndex;
+      if (index === null || index >= records.count) return null;
 
-    const idx = parsed.coverRecordIndex;
-    if (idx >= parsed.recordOffsets.length) return null;
+      // One byte over the limit tells an oversized record from one that just fits.
+      const imageData = await records.read(index, MAX_COVER_BYTES + 1);
+      if (imageData.length > MAX_COVER_BYTES) return null;
 
-    const start = parsed.recordOffsets[idx];
-    const end = parsed.recordOffsets[idx + 1] ?? buf.length;
-    const imageData = buf.slice(start, end);
+      // Validate magic bytes: JPEG (FFD8) or PNG (89504E47)
+      const isJpeg = imageData[0] === 0xff && imageData[1] === 0xd8;
+      const isPng = imageData[0] === 0x89 && imageData[1] === 0x50 && imageData[2] === 0x4e && imageData[3] === 0x47;
 
-    // Validate magic bytes: JPEG (FFD8) or PNG (89504E47)
-    const isJpeg = imageData[0] === 0xff && imageData[1] === 0xd8;
-    const isPng = imageData[0] === 0x89 && imageData[1] === 0x50 && imageData[2] === 0x4e && imageData[3] === 0x47;
-
-    if (!isJpeg && !isPng) return null;
-    return imageData;
+      return isJpeg || isPng ? imageData : null;
+    });
   } catch {
     return null;
   }

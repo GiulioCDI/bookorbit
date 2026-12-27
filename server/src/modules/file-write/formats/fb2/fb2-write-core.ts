@@ -1,24 +1,18 @@
 import { createReadStream, createWriteStream } from 'fs';
 import { open, unlink } from 'fs/promises';
-import type { FileHandle } from 'fs/promises';
 import { dirname, join } from 'path';
 import { randomUUID } from 'crypto';
 import { pipeline } from 'stream/promises';
 
-import { decodeFb2, detectFb2Encoding, encodeFb2, isFb2EncodingSupported, type Fb2Encoding } from '../../../../common/utils/fb2-encoding.utils';
+import { buildBinaryElement, findBinarySpan, findRootCloseOffset } from '../../../../common/fb2/fb2-binary-locator';
+import { locateFb2Description, readFb2Encoding, type Fb2DescriptionLocation } from '../../../../common/fb2/fb2-description-locator';
+import { Fb2StructureError } from '../../../../common/fb2/fb2-element-scanner';
+import { encodeFb2, isFb2EncodingSupported } from '../../../../common/utils/fb2-encoding.utils';
 import type { BookWritePayload, BookWritePayloadKey } from '../../interfaces/book-write-payload.interface';
 import { replaceFileAtomically } from '../shared/atomic-file-replace';
 import { inspectCoverImage } from '../shared/cover-image';
-import { buildBinaryElement, findBinarySpan, findRootCloseOffset } from './fb2-binary-locator';
 import { buildFb2Description, readCoverEntryId } from './fb2-description-builder';
-import { Fb2StructureError, findElementClose, findTagEnd } from './fb2-element-scanner';
 
-/**
- * Metadata lives in the <description> element at the very start of an FB2 file,
- * so the writer only decodes a leading window instead of the whole book.
- */
-const HEAD_WINDOW_BYTES = 256 * 1024;
-const MAX_HEAD_WINDOW_BYTES = 8 * 1024 * 1024;
 const DEFAULT_COVER_ENTRY_ID = 'bookorbit-cover';
 const STREAM_CHUNK_BYTES = 1024 * 1024;
 
@@ -29,13 +23,6 @@ type SourceRange = { kind: 'range'; start: number; end: number };
 type LiteralBytes = { kind: 'bytes'; bytes: Buffer };
 type OutputPart = SourceRange | LiteralBytes;
 
-type DescriptionLocation = {
-  startByte: number;
-  endByte: number;
-  descriptionXml: string;
-  xlinkPrefix: string;
-};
-
 export async function writeFb2Metadata(
   filePath: string,
   payload: BookWritePayload,
@@ -45,14 +32,14 @@ export async function writeFb2Metadata(
   const handle = await open(filePath, 'r');
   try {
     const fileSize = (await handle.stat()).size;
-    const encoding = await readEncoding(handle, fileSize);
+    const encoding = await readFb2Encoding(handle, fileSize);
     if (!isFb2EncodingSupported(encoding)) {
       return { status: 'skipped', reason: `unsupported encoding: ${encoding.declared ?? encoding.name}`, fieldsWritten: [] };
     }
 
-    let location: DescriptionLocation | null;
+    let location: Fb2DescriptionLocation | null;
     try {
-      location = await locateDescription(handle, fileSize, encoding);
+      location = await locateFb2Description(handle, fileSize, encoding);
     } catch (error) {
       if (error instanceof Fb2StructureError) {
         return { status: 'skipped', reason: error.message, fieldsWritten: [] };
@@ -112,57 +99,6 @@ export async function writeFb2Metadata(
     return { status: 'success', fieldsWritten };
   } finally {
     await handle.close();
-  }
-}
-
-async function readEncoding(handle: FileHandle, fileSize: number): Promise<Fb2Encoding> {
-  const length = Math.min(1024, Math.max(fileSize, 1));
-  const buffer = Buffer.alloc(length);
-  const { bytesRead } = await handle.read(buffer, 0, length, 0);
-  return detectFb2Encoding(buffer.subarray(0, bytesRead));
-}
-
-/**
- * Reads a leading window and resolves the byte span of <description>. The window
- * grows when the block is unusually large (for example a very long annotation)
- * and gives up rather than buffering an entire book.
- */
-async function locateDescription(handle: FileHandle, fileSize: number, encoding: Fb2Encoding): Promise<DescriptionLocation | null> {
-  for (let windowBytes = HEAD_WINDOW_BYTES; ; windowBytes *= 4) {
-    const length = Math.min(windowBytes, fileSize);
-    const buffer = Buffer.alloc(Math.max(length, 1));
-    const { bytesRead } = await handle.read(buffer, 0, length, 0);
-    const headText = decodeFb2(buffer.subarray(0, bytesRead), encoding);
-
-    const descriptionAt = headText.search(/<description[\s>]/);
-    if (descriptionAt < 0) {
-      if (length >= fileSize || windowBytes >= MAX_HEAD_WINDOW_BYTES) return null;
-      continue;
-    }
-
-    const bodyAt = headText.search(/<body[\s>]/);
-    if (bodyAt >= 0 && bodyAt < descriptionAt) {
-      throw new Fb2StructureError('body precedes description');
-    }
-
-    let endOffset: number;
-    try {
-      const contentStart = findTagEnd(headText, descriptionAt) + 1;
-      endOffset = findTagEnd(headText, findElementClose(headText, 'description', contentStart)) + 1;
-    } catch (error) {
-      const exhausted = length >= fileSize || windowBytes >= MAX_HEAD_WINDOW_BYTES;
-      if (exhausted) throw error;
-      continue;
-    }
-
-    const xlinkPrefix = headText.match(/xmlns:([\w.-]+)\s*=\s*["']http:\/\/www\.w3\.org\/1999\/xlink["']/)?.[1] ?? 'l';
-
-    return {
-      startByte: encodeFb2(headText.slice(0, descriptionAt), encoding).length,
-      endByte: encodeFb2(headText.slice(0, endOffset), encoding).length,
-      descriptionXml: headText.slice(descriptionAt, endOffset),
-      xlinkPrefix,
-    };
   }
 }
 

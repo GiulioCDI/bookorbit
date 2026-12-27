@@ -33,6 +33,7 @@ export interface SevenZipModule {
 
 let _instance: SevenZipModule | null = null;
 let _instancePromise: Promise<SevenZipModule> | null = null;
+let _capturedLines: string[] | null = null;
 
 export async function getSevenZip(): Promise<SevenZipModule> {
   if (_instance) return _instance;
@@ -41,7 +42,8 @@ export async function getSevenZip(): Promise<SevenZipModule> {
     _instancePromise = import('7z-wasm')
       .then((mod) => {
         const factory = (mod.default ?? mod) as unknown as (opts?: object) => Promise<SevenZipModule>;
-        return factory();
+        // 7-Zip prints a report for every command; keep it out of the server log unless a caller wants it.
+        return factory({ print: (line: string) => _capturedLines?.push(line) });
       })
       .then((module) => {
         _instance = module;
@@ -53,6 +55,18 @@ export async function getSevenZip(): Promise<SevenZipModule> {
       });
   }
   return _instancePromise;
+}
+
+/** The lines 7-Zip prints while `run` executes. `run` must be synchronous, as `callMain` is. */
+export function captureSevenZipOutput(run: () => void): string[] {
+  const lines: string[] = [];
+  _capturedLines = lines;
+  try {
+    run();
+  } finally {
+    _capturedLines = null;
+  }
+  return lines;
 }
 
 /**

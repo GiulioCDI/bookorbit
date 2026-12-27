@@ -2,6 +2,7 @@ import { readFile } from 'fs/promises';
 import { XMLParser } from 'fast-xml-parser';
 
 import { decodeFb2Document } from '../../../common/utils/fb2-encoding.utils';
+import { readLargeFb2Cover } from './fb2-large-file';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -22,6 +23,23 @@ function toArray(val: unknown): unknown[] {
   return [];
 }
 
+function parseFictionBook(xml: string): Record<string, unknown> | undefined {
+  const doc = parser.parse(xml) as Record<string, unknown>;
+  return (doc['FictionBook'] ?? doc['fictionbook']) as Record<string, unknown> | undefined;
+}
+
+/** The id of the image the description's <coverpage> points at. */
+function coverImageId(fb: Record<string, unknown> | undefined): string | null {
+  const description = fb?.['description'] as Record<string, unknown> | undefined;
+  const titleInfo = description?.['title-info'] as Record<string, unknown> | undefined;
+  const coverpage = titleInfo?.['coverpage'] as Record<string, unknown> | undefined;
+  if (!coverpage) return null;
+
+  const firstImage = toArray(coverpage['image'])[0];
+  const href = attr(firstImage, '@_href') || attr(firstImage, '@_l:href');
+  return (href.startsWith('#') ? href.slice(1) : href) || null;
+}
+
 /**
  * Extract the cover image bytes from an FB2 file.
  * Finds the image referenced by <coverpage><image l:href="#id"/></coverpage>
@@ -29,28 +47,15 @@ function toArray(val: unknown): unknown[] {
  */
 export async function extractFb2Cover(absolutePath: string): Promise<Buffer | null> {
   try {
-    const { text: xml } = decodeFb2Document(await readFile(absolutePath));
-    const doc = parser.parse(xml) as Record<string, unknown>;
+    const large = await readLargeFb2Cover(absolutePath, (descriptionXml) => coverImageId(parseFictionBook(descriptionXml)));
+    if (large) return large.cover;
 
-    const fb = (doc['FictionBook'] ?? doc['fictionbook']) as Record<string, unknown> | undefined;
-    if (!fb) return null;
-
-    // Find coverpage image href
-    const description = fb['description'] as Record<string, unknown> | undefined;
-    const titleInfo = description?.['title-info'] as Record<string, unknown> | undefined;
-    const coverpage = titleInfo?.['coverpage'] as Record<string, unknown> | undefined;
-    if (!coverpage) return null;
-
-    const images = toArray(coverpage['image']);
-    const firstImage = images[0];
-    const href = attr(firstImage, '@_href') || attr(firstImage, '@_l:href');
-    if (!href) return null;
-
-    const imageId = href.startsWith('#') ? href.slice(1) : href;
+    const fb = parseFictionBook(decodeFb2Document(await readFile(absolutePath)).text);
+    const imageId = coverImageId(fb);
+    if (!fb || !imageId) return null;
 
     // Find matching binary element
-    const binaries = toArray(fb['binary']);
-    const binary = binaries.find((b) => attr(b, '@_id') === imageId);
+    const binary = toArray(fb['binary']).find((b) => attr(b, '@_id') === imageId);
     if (!binary) return null;
 
     const b64 = (binary as Record<string, unknown>)['#text'];

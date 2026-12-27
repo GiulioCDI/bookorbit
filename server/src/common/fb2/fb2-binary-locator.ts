@@ -71,6 +71,21 @@ export async function findBinarySpan(handle: FileHandle, id: string, from: numbe
   return null;
 }
 
+/** Finds where the first <binary> element at or after `from` opens, or null when there is none. */
+export async function findFirstBinaryOffset(handle: FileHandle, from: number, fileSize: number): Promise<number | null> {
+  const buffer = Buffer.alloc(CHUNK_BYTES);
+  let position = from;
+  while (position < fileSize) {
+    const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, fileSize - position), position);
+    const at = buffer.subarray(0, bytesRead).indexOf(BINARY_OPEN);
+    if (at >= 0) return position + at;
+    if (bytesRead < BINARY_OPEN.length) return null;
+    // Step back so a tag split across two chunks is whole in the next one.
+    position += bytesRead - (BINARY_OPEN.length - 1);
+  }
+  return null;
+}
+
 /** Finds the offset of the root closing tag, scanning backwards from the end. */
 export async function findRootCloseOffset(handle: FileHandle, fileSize: number): Promise<number | null> {
   const window = Math.min(CHUNK_BYTES, fileSize);
