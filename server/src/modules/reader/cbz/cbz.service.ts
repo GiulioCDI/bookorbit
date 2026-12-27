@@ -4,7 +4,7 @@ import { createReadStream } from 'fs';
 import { mkdtemp, rm, stat } from 'fs/promises';
 import { tmpdir } from 'os';
 import { extname, join } from 'path';
-import { createExtractorFromFile, UnrarError } from 'node-unrar-js';
+import { isUnrarError, withRarFile } from '../../../common/archive/rar-file';
 import { imageContentTypeFromPath } from '../../../common/image-content-type';
 import { detectComicContainerFormat } from '../../../common/comic-format-detect';
 import { createCbzZipEntryReadStream, readCbzZipIndex, type CbzZipEntry } from '../../../common/cbz-zip-reader';
@@ -32,13 +32,6 @@ function mimeForExt(name: string): string {
 }
 
 // ── CBR: node-unrar-js ─────────────────────────────────────────────────────────
-
-function isUnrarError(err: unknown): err is Error {
-  if (typeof UnrarError === 'function' && err instanceof UnrarError) return true;
-  if (!(err instanceof Error)) return false;
-  const reason = (err as Error & { reason?: unknown }).reason;
-  return typeof reason === 'string' && reason.startsWith('ERAR_');
-}
 
 function unreadableCbrArchive(err: Error): UnprocessableEntityException {
   return new UnprocessableEntityException(`CBR archive is unreadable: ${err.message}`);
@@ -216,13 +209,13 @@ export class CbzService implements OnModuleDestroy {
 
     const pages: string[] = [];
     try {
-      const extractor = await createExtractorFromFile({ filepath: filePath });
-      const { fileHeaders } = extractor.getFileList();
-      for (const h of fileHeaders) {
-        if (!h.flags.directory && isImage(h.name) && !isHidden(h.name)) {
-          pages.push(h.name);
+      await withRarFile({ filepath: filePath }, (extractor) => {
+        for (const h of extractor.getFileList().fileHeaders) {
+          if (!h.flags.directory && isImage(h.name) && !isHidden(h.name)) {
+            pages.push(h.name);
+          }
         }
-      }
+      });
     } catch (err) {
       // Some RAR 1.5 archives throw ERAR_BAD_DATA at the end-of-archive
       // marker instead of returning ERAR_END_ARCHIVE. If we already have
@@ -244,13 +237,13 @@ export class CbzService implements OnModuleDestroy {
     const extractedName = `page${extname(pageName)}`;
     let found = false;
     try {
-      const extractor = await createExtractorFromFile({ filepath: filePath, targetPath: tempDir, filenameTransform: () => extractedName });
-      // Pass an array so the extractor stops after the first match and never
-      // hits the malformed end-of-archive marker present in some RAR 1.5 files.
-      const { files } = extractor.extract({ files: [pageName] });
-      for (const file of files) {
-        if (!file.fileHeader.flags.directory) found = true;
-      }
+      await withRarFile({ filepath: filePath, targetPath: tempDir, filenameTransform: () => extractedName }, (extractor) => {
+        // Pass an array so the extractor stops after the first match and never
+        // hits the malformed end-of-archive marker present in some RAR 1.5 files.
+        for (const file of extractor.extract({ files: [pageName] }).files) {
+          if (!file.fileHeader.flags.directory) found = true;
+        }
+      });
     } catch (err) {
       await this.removeRarTempDir(tempDir);
       if (isUnrarError(err)) {
