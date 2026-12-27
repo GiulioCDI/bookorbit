@@ -1,7 +1,9 @@
 import { posix } from 'path';
 import { readSevenZipEntry } from '../../../common/archive/sevenzip-entry';
-import { MAX_CBZ_ENTRY_BYTES } from '../../../common/cbz-zip-reader';
 import { compareArchiveEntryNames, isArchiveImageFile, isHiddenArchivePath } from './archive-image-utils';
+
+/** The largest cover image to unpack in memory. */
+const MAX_CBZ_ENTRY_BYTES = 256 * 1024 * 1024;
 
 /** The first image by file name, the order the comic reader shows CB7 pages in. */
 export async function extractCb7Cover(absolutePath: string): Promise<Buffer | null> {
